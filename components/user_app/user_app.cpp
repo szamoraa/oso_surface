@@ -3,19 +3,22 @@
 #include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
-#include "esp_wifi.h"
-#include "esp_event.h"
-#include "esp_netif.h"
-#include "esp_sntp.h"
-#include "nvs_flash.h"
 #include "i2c_bsp.h"
 #include "lcd_touch_bsp.h"
-#include "driver/gpio.h"
 #include "user_config.h"
 #include "esp_log.h"
 #include "user_app.h"
 #include "lvgl_port_bsp.h"
 #include "lvgl.h"
+#include "lv_fonts.h"
+
+#if CONFIG_OSO_WIFI_SYNC
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_sntp.h"
+#include "nvs_flash.h"
+#endif
 
 static const char *TAG = "oso";
 
@@ -26,7 +29,9 @@ LcdTouchPanel touch_dev(i2c_dev, TOUCH_ADDR);
 
 LcdTouchPanel Custom_GetLcdTouchPanel(void) { return touch_dev; }
 
-// ─── WiFi + SNTP ─────────────────────────────────────────────────────────────
+// ─── WiFi + SNTP (enabled via idf.py menuconfig → OSO Watch) ─────────────────
+
+#if CONFIG_OSO_WIFI_SYNC
 
 static EventGroupHandle_t s_wifi_eg;
 #define WIFI_CONNECTED BIT0
@@ -45,7 +50,14 @@ static void wifi_handler(void *, esp_event_base_t base, int32_t id, void *) {
     }
 }
 
-static void wifi_init(void) {
+static void wifi_sntp_init(void) {
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
     s_wifi_eg = xEventGroupCreate();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -66,40 +78,34 @@ static void wifi_init(void) {
     EventBits_t bits = xEventGroupWaitBits(s_wifi_eg, WIFI_CONNECTED | WIFI_FAILED,
                                            pdFALSE, pdFALSE, pdMS_TO_TICKS(15000));
     if (bits & WIFI_CONNECTED) {
-        ESP_LOGI(TAG, "WiFi connected");
+        ESP_LOGI(TAG, "WiFi connected, syncing SNTP...");
+        esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+        esp_sntp_setservername(0, "pool.ntp.org");
+        esp_sntp_init();
+        time_t now = 0;
+        struct tm t = {};
+        for (int i = 0; i < 20 && t.tm_year < (2024 - 1900); i++) {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            time(&now);
+            localtime_r(&now, &t);
+        }
+        ESP_LOGI(TAG, "SNTP synced");
     } else {
-        ESP_LOGW(TAG, "WiFi failed — running without SNTP");
+        ESP_LOGW(TAG, "WiFi failed — no SNTP sync");
     }
 }
 
-static void sntp_sync(void) {
-    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, "pool.ntp.org");
-    esp_sntp_init();
-
-    time_t now = 0;
-    struct tm t = {};
-    for (int i = 0; i < 20 && t.tm_year < (2024 - 1900); i++) {
-        ESP_LOGI(TAG, "Waiting for SNTP sync...");
-        vTaskDelay(pdMS_TO_TICKS(2000));
-        time(&now);
-        localtime_r(&now, &t);
-    }
-    // Set your local timezone here, e.g. "CST6CDT" or "EST5EDT"
-    setenv("TZ", CONFIG_SNTP_TIMEZONE, 1);
-    tzset();
-    ESP_LOGI(TAG, "Time synced");
-}
+#endif // CONFIG_OSO_WIFI_SYNC
 
 // ─── Watch face ──────────────────────────────────────────────────────────────
 
-// 466×466 round AMOLED — center at (233,233)
+// 466×466 round AMOLED, center at (233,233)
 #define CX       233
 #define CY       233
-#define ORBIT_R  215   // sits ~18px inside the 233-radius edge
+#define ORBIT_R  215   // dot center sits ~18px inside the 233-radius edge
 #define DOT_D    18
 
-// Colors from Figma design
+// Figma design colors
 #define COL_H  0xff3b5d   // red
 #define COL_M  0x698eff   // blue
 #define COL_S  0x01ee95   // green
@@ -108,7 +114,7 @@ static void sntp_sync(void) {
 static lv_obj_t *lbl_h, *lbl_m, *lbl_s;
 static lv_obj_t *dot_h, *dot_m, *dot_s;
 
-// angle_clock: 0 = 12 o'clock, clockwise in radians
+// angle: 0 = 12 o'clock, clockwise in radians
 static void place_dot(lv_obj_t *dot, float angle) {
     int x = (int)(CX + ORBIT_R * sinf(angle)) - DOT_D / 2;
     int y = (int)(CY - ORBIT_R * cosf(angle)) - DOT_D / 2;
@@ -125,9 +131,10 @@ static void clock_tick(lv_timer_t *) {
     snprintf(buf, sizeof(buf), "%02d", t.tm_min);   lv_label_set_text(lbl_m, buf);
     snprintf(buf, sizeof(buf), "%02d", t.tm_sec);   lv_label_set_text(lbl_s, buf);
 
-    // Hour hand sweeps full circle in 12 hours, offset by minutes
-    float h_ang = ((t.tm_hour % 12) * 3600.0f + t.tm_min * 60.0f + t.tm_sec) / 43200.0f * 2.0f * (float)M_PI;
-    // Minute hand sweeps full circle in 60 minutes, offset by seconds
+    // Hour hand: full sweep in 12 h, offset by minutes+seconds
+    float h_ang = ((t.tm_hour % 12) * 3600.0f + t.tm_min * 60.0f + t.tm_sec)
+                  / 43200.0f * 2.0f * (float)M_PI;
+    // Minute hand: full sweep in 60 min, offset by seconds
     float m_ang = (t.tm_min * 60.0f + t.tm_sec) / 3600.0f * 2.0f * (float)M_PI;
     place_dot(dot_h, h_ang);
     place_dot(dot_m, m_ang);
@@ -155,9 +162,8 @@ static lv_obj_t *make_dot(lv_obj_t *scr, uint32_t col_hex) {
 
 static lv_obj_t *make_label(lv_obj_t *scr, uint32_t col_hex, int y_ofs) {
     lv_obj_t *l = lv_label_create(scr);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_font(l, &geist_thin_56, 0);
     lv_obj_set_style_text_color(l, lv_color_hex(col_hex), 0);
-    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(l, "00");
     lv_obj_align(l, LV_ALIGN_CENTER, 0, y_ofs);
     return l;
@@ -168,10 +174,10 @@ void user_ui_init(void) {
     lv_obj_set_style_bg_color(scr, lv_color_hex(COL_BG), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
 
-    // Stacked H / M / S labels, centered, ~66px apart (fits comfortably on 466px)
-    lbl_h = make_label(scr, COL_H, -66);
+    // Stacked H / M / S labels, ~70px apart (font 56 → ~64px cap height)
+    lbl_h = make_label(scr, COL_H, -70);
     lbl_m = make_label(scr, COL_M,   0);
-    lbl_s = make_label(scr, COL_S, +66);
+    lbl_s = make_label(scr, COL_S, +70);
 
     // Orbiting edge dots
     dot_h = make_dot(scr, COL_H);
@@ -180,20 +186,18 @@ void user_ui_init(void) {
 
     clock_tick(NULL);
     sec_tick(NULL);
-    lv_timer_create(clock_tick, 1000, NULL);   // update labels + hour/min dots every second
-    lv_timer_create(sec_tick,     33, NULL);   // ~30 fps for smooth seconds sweep
+    lv_timer_create(clock_tick, 1000, NULL);   // labels + hour/min dots every second
+    lv_timer_create(sec_tick,     33, NULL);   // ~30 fps smooth seconds sweep
 }
 
-// ─── App init (runs before LVGL, on main task) ───────────────────────────────
+// ─── App init ────────────────────────────────────────────────────────────────
 
 void user_app_init(void) {
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(ret);
+    // Calgary / Mountain Time: UTC-7 standard, UTC-6 daylight
+    setenv("TZ", "MST7MDT,M3.2.0,M11.1.0", 1);
+    tzset();
 
-    wifi_init();
-    sntp_sync();
+#if CONFIG_OSO_WIFI_SYNC
+    wifi_sntp_init();
+#endif
 }
