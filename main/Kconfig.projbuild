@@ -1,0 +1,23 @@
+menu "OSO Watch Configuration"
+
+    config WIFI_SSID
+        string "WiFi SSID"
+        default "myssid"
+        help
+            SSID of the AP to connect to for SNTP time sync.
+
+    config WIFI_PASS
+        string "WiFi Password"
+        default "mypassword"
+        help
+            Password for the WiFi AP.
+
+    config SNTP_TIMEZONE
+        string "Timezone (POSIX)"
+        default "UTC0"
+        help
+            POSIX timezone string, e.g. "EST5EDT,M3.2.0,M11.1.0"
+            or "CST-8" for China Standard Time.
+            See https://www.gnu.org/software/libc/manual/html_node/TZ-Variable.html
+
+endmenu
